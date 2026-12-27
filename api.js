@@ -53,18 +53,20 @@
   /* ---------------- 健康检查 ---------------- */
   const health = () => request('GET', '/api/health');
 
-  /* ---------------- 账号（对应 db.js 的用户逻辑） ---------------- */
+  /* ---------------- 账号（对应 db.js 的用户逻辑，账号 = 邮箱） ---------------- */
   const auth = {
-    /** 注册；成功后自动保存 token */
-    async register({ accountId, nickname, wechat, password }) {
-      const d = await request('POST', '/api/auth/register', { accountId, nickname, wechat, password });
+    /** 注册（邮箱 + 密码）；成功后自动保存 token */
+    async register({ email, accountId, nickname, wechat, password }) {
+      const mail = String(email || accountId || '').trim().toLowerCase();
+      const d = await request('POST', '/api/auth/register', { email: mail, nickname, wechat, password });
       if (d.token) Token.set(d.token);
       return d.user;
     },
 
-    /** 登录；成功后自动保存 token */
-    async login({ accountId, password }) {
-      const d = await request('POST', '/api/auth/login', { accountId, password });
+    /** 登录（邮箱 + 密码）；成功后自动保存 token */
+    async login({ email, accountId, password }) {
+      const mail = String(email || accountId || '').trim().toLowerCase();
+      const d = await request('POST', '/api/auth/login', { email: mail, password });
       if (d.token) Token.set(d.token);
       return d.user;
     },
