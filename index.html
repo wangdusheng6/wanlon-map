@@ -72,6 +72,8 @@
         import {
             openDB,
             registerUser,
+            sendEmailCode,
+            resetPassword,
             loginByUsername,
             recoverPassword,
             changePassword
@@ -231,30 +233,66 @@
             const panel = $('login-panel');
             panel.innerHTML = `<h2>注册新账号</h2>
             <input id="reg-email" type="email" placeholder="邮箱" autocomplete="email">
+            <input id="reg-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6位邮箱验证码">
+            <button class="switch-btn" id="send-code">发送验证码</button>
             <input id="reg-name" placeholder="昵称（可选）">
             <input id="reg-pwd" type="password" placeholder="密码（至少4位）">
-            <input id="reg-wechat" placeholder="微信号">
+            <input id="reg-wechat" placeholder="微信号（可选，用于找回）">
             <button id="do-reg">注册</button>
             <button class="switch-btn" id="back-login">返回登录</button>
             <div id="reg-msg" class="error-msg"></div>`;
 
+            const regMsg = $('reg-msg');
+            const sendBtn = $('send-code');
+            const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/;
+            let left = 0, timer = null;
+
+            sendBtn.onclick = async () => {
+                const email = $('reg-email').value.trim();
+                if (!EMAIL_RE.test(email)) { setMsg(regMsg, '请输入有效的邮箱地址'); return; }
+                sendBtn.disabled = true;
+                sendBtn.textContent = '发送中…';
+                try {
+                    await sendEmailCode(email, 'register');
+                    setMsg(regMsg, '验证码已发送，请查收邮箱（5 分钟内有效）', true);
+                    left = 60;
+                    sendBtn.textContent = `${left} 秒后可重发`;
+                    timer = setInterval(() => {
+                        left -= 1;
+                        if (left <= 0) {
+                            clearInterval(timer); timer = null;
+                            sendBtn.disabled = false;
+                            sendBtn.textContent = '重新发送';
+                        } else {
+                            sendBtn.textContent = `${left} 秒后可重发`;
+                        }
+                    }, 1000);
+                } catch (e) {
+                    setMsg(regMsg, e.message || '发送失败');
+                    sendBtn.disabled = false;
+                    sendBtn.textContent = '发送验证码';
+                }
+            };
+
             $('do-reg').onclick = async () => {
                 const email = $('reg-email').value.trim();
+                const code = $('reg-code').value.trim();
                 const name = $('reg-name').value.trim();
                 const pwd = $('reg-pwd').value;
                 const wechat = $('reg-wechat').value.trim();
                 const msgDiv = $('reg-msg');
 
                 if (!email || !pwd) { setMsg(msgDiv, '请填写邮箱和密码'); return; }
-                if (!/^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(email)) { setMsg(msgDiv, '请输入有效的邮箱地址'); return; }
+                if (!EMAIL_RE.test(email)) { setMsg(msgDiv, '请输入有效的邮箱地址'); return; }
+                if (!code) { setMsg(msgDiv, '请填写邮箱验证码'); return; }
                 if (pwd.length < 4) { setMsg(msgDiv, '密码长度至少4位'); return; }
 
                 const btn = $('do-reg');
                 btn.disabled = true;
                 try {
-                    const res = await registerUser(email, name, pwd, wechat);
+                    const res = await registerUser(email, code, name, pwd, wechat);
                     setMsg(msgDiv, `注册成功！账号：${res.accountId}`, true);
-                    // 不再整页跳转导致提示一闪而过，而是停留展示账号 ID
+                    // 不再整页跳转导致提示一闪而过，而是停留展示账号
                     const back = document.createElement('button');
                     back.className = 'switch-btn';
                     back.textContent = '去登录';
@@ -270,23 +308,62 @@
 
         function showForgot() {
             const panel = $('login-panel');
-            panel.innerHTML = `<h2>找回密码</h2>
-            <input id="forgot-wechat" placeholder="绑定微信号">
-            <button id="do-recover">获取密码</button>
+            panel.innerHTML = `<h2>重置密码</h2>
+            <input id="forgot-email" type="email" placeholder="注册邮箱" autocomplete="email">
+            <input id="forgot-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6位邮箱验证码">
+            <button class="switch-btn" id="send-code2">发送验证码</button>
+            <input id="forgot-new-pwd" type="password" placeholder="新密码（至少4位）">
+            <button id="do-recover">重置密码</button>
             <button class="switch-btn" id="back-login2">返回登录</button>
             <div id="recover-msg" class="error-msg"></div>`;
 
-            $('do-recover').onclick = async () => {
-                const wechat = $('forgot-wechat').value.trim();
-                const msgDiv = $('recover-msg');
-                if (!wechat) { setMsg(msgDiv, '请输入微信号'); return; }
+            const msgDiv = $('recover-msg');
+            const sendBtn = $('send-code2');
+            const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/;
+            let left = 0, timer = null;
+
+            sendBtn.onclick = async () => {
+                const email = $('forgot-email').value.trim();
+                if (!EMAIL_RE.test(email)) { setMsg(msgDiv, '请输入有效的邮箱地址'); return; }
+                sendBtn.disabled = true;
+                sendBtn.textContent = '发送中…';
                 try {
-                    const pwd = await recoverPassword(wechat);
-                    // 用 textContent 输出，避免密码中的特殊字符被当作 HTML
-                    msgDiv.textContent = '您的密码: ' + pwd;
-                    msgDiv.classList.add('success');
+                    await sendEmailCode(email, 'reset');
+                    setMsg(msgDiv, '验证码已发送，请查收邮箱（5 分钟内有效）', true);
+                    left = 60;
+                    sendBtn.textContent = `${left} 秒后可重发`;
+                    timer = setInterval(() => {
+                        left -= 1;
+                        if (left <= 0) {
+                            clearInterval(timer); timer = null;
+                            sendBtn.disabled = false;
+                            sendBtn.textContent = '重新发送';
+                        } else {
+                            sendBtn.textContent = `${left} 秒后可重发`;
+                        }
+                    }, 1000);
                 } catch (e) {
-                    setMsg(msgDiv, e.message || '找回失败');
+                    setMsg(msgDiv, e.message || '发送失败');
+                    sendBtn.disabled = false;
+                    sendBtn.textContent = '发送验证码';
+                }
+            };
+
+            $('do-recover').onclick = async () => {
+                const email = $('forgot-email').value.trim();
+                const code = $('forgot-code').value.trim();
+                const newPwd = $('forgot-new-pwd').value;
+                if (!EMAIL_RE.test(email)) { setMsg(msgDiv, '请输入有效的邮箱地址'); return; }
+                if (!code) { setMsg(msgDiv, '请填写邮箱验证码'); return; }
+                if (newPwd.length < 4) { setMsg(msgDiv, '新密码长度至少4位'); return; }
+                const btn = $('do-recover');
+                btn.disabled = true;
+                try {
+                    await resetPassword(email, code, newPwd);
+                    setMsg(msgDiv, '密码已重置，请用新密码登录', true);
+                } catch (e) {
+                    setMsg(msgDiv, e.message || '重置失败');
+                    btn.disabled = false;
                 }
             };
             $('back-login2').onclick = () => showLoginPanel();

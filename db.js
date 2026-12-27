@@ -106,20 +106,40 @@ function assertEmail(email) {
     if (!EMAIL_RE.test(email)) throw new Error('请输入有效的邮箱地址');
 }
 
-/** 注册：邮箱 + 密码（昵称、微信号可选） */
-async function registerUser(email, nickname, password, wechat) {
+/** 发送邮箱验证码：purpose = 'register' | 'reset' */
+async function sendEmailCode(email, purpose = 'register') {
     const mail = normalizeEmail(email);
     assertEmail(mail);
+    const d = await api('POST', '/api/auth/send-code', { email: mail, purpose });
+    return { ok: true, ttl: d.ttl || 300 };
+}
+
+/** 注册：邮箱 + 邮箱验证码 + 密码（昵称、微信号可选） */
+async function registerUser(email, code, nickname, password, wechat) {
+    const mail = normalizeEmail(email);
+    assertEmail(mail);
+    if (!code) throw new Error('请填写邮箱验证码');
     if (!password) throw new Error('请填写密码');
     if (String(password).length < 4) throw new Error('密码长度至少4位');
     const d = await api('POST', '/api/auth/register', {
         email: mail,
+        code: String(code).trim(),
         nickname: String(nickname || '').trim(),
         wechat: String(wechat || '').trim(),
         password,
     });
     if (d.token) setToken(d.token);
     return { accountId: d.user.accountId, email: mail, username: d.user.nickname || nickname || mail, wechat: d.user.wechat };
+}
+
+/** 用邮箱验证码重置密码 */
+async function resetPassword(email, code, newPassword) {
+    const mail = normalizeEmail(email);
+    assertEmail(mail);
+    if (!code) throw new Error('请填写邮箱验证码');
+    if (!newPassword || String(newPassword).length < 4) throw new Error('新密码长度至少4位');
+    await api('POST', '/api/auth/reset-password', { email: mail, code: String(code).trim(), newPassword });
+    return true;
 }
 
 /** 登录：邮箱 + 密码 */
@@ -300,6 +320,8 @@ export {
     openDB,
     getDB,
     registerUser,
+    sendEmailCode,
+    resetPassword,
     loginByEmail,
     loginByUsername,
     recoverPassword,
