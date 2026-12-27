@@ -6,8 +6,8 @@
 // 因此 map.html / home.html / text.html 的调用代码无需改动。
 //
 // 架构要点：
-//   · 账号：服务端生成 accountId、scrypt 加盐哈希、HMAC token
-//   · 数据：按 accountId 隔离，键为 accountId::store::key
+//   · 账号：以「邮箱」为账号（统一小写），scrypt 加盐哈希、HMAC token
+//   · 数据：按邮箱（accountId 字段）隔离，键为 邮箱::store::key
 //   · canvas 大图：单独存 drafts，带本地缓存避免重复上传
 // ============================================================================
 
@@ -95,26 +95,44 @@ async function openDB() {
 }
 function getDB() { return __opened ? { remote: true } : null; }
 
-// ---------- 账号 ----------
-async function registerUser(username, password, wechat) {
-    if (!username || !password || !wechat) throw new Error('请填写完整信息');
-    const d = await api('POST', '/api/auth/register', {
-        username: String(username).trim(),
-        password,
-        wechat: String(wechat).trim(),
-    });
-    if (d.token) setToken(d.token);
-    return { accountId: d.user.accountId, username: d.user.username || username, wechat: d.user.wechat };
+// ---------- 账号（邮箱 + 密码） ----------
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/;
+
+function normalizeEmail(v) {
+    return String(v == null ? '' : v).trim().toLowerCase();
 }
 
-async function loginByUsername(username, password) {
-    const d = await api('POST', '/api/auth/login', {
-        username: String(username).trim(),
+function assertEmail(email) {
+    if (!EMAIL_RE.test(email)) throw new Error('请输入有效的邮箱地址');
+}
+
+/** 注册：邮箱 + 密码（昵称、微信号可选） */
+async function registerUser(email, nickname, password, wechat) {
+    const mail = normalizeEmail(email);
+    assertEmail(mail);
+    if (!password) throw new Error('请填写密码');
+    if (String(password).length < 4) throw new Error('密码长度至少4位');
+    const d = await api('POST', '/api/auth/register', {
+        email: mail,
+        nickname: String(nickname || '').trim(),
+        wechat: String(wechat || '').trim(),
         password,
     });
     if (d.token) setToken(d.token);
-    return { accountId: d.user.accountId, username: d.user.username || d.user.nickname || username };
+    return { accountId: d.user.accountId, email: mail, username: d.user.nickname || nickname || mail, wechat: d.user.wechat };
 }
+
+/** 登录：邮箱 + 密码 */
+async function loginByEmail(email, password) {
+    const mail = normalizeEmail(email);
+    assertEmail(mail);
+    const d = await api('POST', '/api/auth/login', { email: mail, password });
+    if (d.token) setToken(d.token);
+    return { accountId: d.user.accountId, email: mail, username: d.user.nickname || d.user.email || mail };
+}
+
+// 旧名字保留，内部就是邮箱登录（其他页面还在用这个名字）
+const loginByUsername = loginByEmail;
 
 async function recoverPassword(wechat) {
     const d = await api('POST', '/api/auth/recover', { wechat: String(wechat).trim() });
@@ -282,6 +300,7 @@ export {
     openDB,
     getDB,
     registerUser,
+    loginByEmail,
     loginByUsername,
     recoverPassword,
     changePassword,
