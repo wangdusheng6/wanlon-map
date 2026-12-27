@@ -43,26 +43,33 @@ async function api(method, path, body, opts = {}) {
     const token = getToken();
     if (token) headers.Authorization = 'Bearer ' + token;
 
-    const controller = new AbortController();
-    const timeoutMs = opts.timeout || 60000;   // 大图上传给足时间
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    let res;
-    try {
-        res = await fetch(url, {
-            method,
-            headers,
-            body: body === undefined ? undefined : JSON.stringify(body),
-            signal: controller.signal,
-        });
-    } catch (e) {
-        clearTimeout(timer);
-        if (e.name === 'AbortError') {
-            throw new Error('请求超时（服务端可能正在冷启动，请稍后重试）');
+    // Render 免费实例冷启动/国内网络抖动会让首个请求直接失败，
+    // 所以网络层失败时自动重试，避免用户看到「无法连接服务器」。
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const attempts = 3;
+    let res = null;
+    let lastErr = null;
+    for (let i = 0; i < attempts; i++) {
+        const controller = new AbortController();
+        const timeoutMs = opts.timeout || 60000;   // 大图上传给足时间
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            res = await fetch(url, { method, headers, body: payload, signal: controller.signal });
+            clearTimeout(timer);
+            break;
+        } catch (e) {
+            clearTimeout(timer);
+            lastErr = e;
+            if (e.name === 'AbortError') {
+                throw new Error('请求超时（服务端可能正在冷启动，请稍后重试）');
+            }
+            if (i < attempts - 1) await new Promise(r => setTimeout(r, 1200 * (i + 1)));
         }
-        throw new Error('无法连接服务器，请检查网络或后端是否已启动');
     }
-    clearTimeout(timer);
+    if (!res) {
+        throw new Error('无法连接服务器（已重试 ' + attempts + ' 次）：' +
+            (lastErr && lastErr.message ? lastErr.message : '网络不可达'));
+    }
 
     let data = null;
     const text = await res.text();
