@@ -7,6 +7,9 @@
     <title>3D世界地图</title>
     <!-- 引用公共样式 -->
     <link rel="stylesheet" href="style.css">
+    <!-- 后端配置与 API 客户端（好友协作/同步依赖） -->
+    <script src="config.js"></script>
+    <script src="api.js"></script>
     <style>
         #mainMap {
             height: 100vh;
@@ -1637,6 +1640,8 @@
             const urlParams = new URLSearchParams(window.location.search);
             const ownerId = urlParams.get('accountId');  // 存档所属者
             const archiveId = urlParams.get('archiveId'); // 存档ID
+            // shared=1 表示以「好友协作」模式打开：从后端读写对方存档并轮询同步
+            window.__sharedMode = urlParams.get('shared') === '1';
 
             // 从localStorage读取当前登录用户
             const currentUserData = localStorage.getItem('currentUser');
@@ -1647,34 +1652,34 @@
 
             currentUser = JSON.parse(currentUserData);
 
-            // 验证当前用户是否存在
-            const db = getDB();
-            const tx = db.transaction(['users'], 'readonly');
-            const userStore = tx.objectStore('users');
-            const user = await new Promise(resolve => {
-                const req = userStore.get(currentUser.accountId);
-                req.onsuccess = () => resolve(req.result);
-            });
-
-            if (!user) {
-                alert('用户不存在，请重新登录');
-                clearLoginState();
-                window.location.href = 'index.html';
-                return;
+            // 校验登录态：数据都在服务端，用 token 判断，不再读本机 IndexedDB
+            try {
+                if (window.WM && window.WM.auth) await window.WM.auth.me();
+            } catch (e) {
+                if (e.status === 401) {
+                    alert('登录已失效，请重新登录');
+                    clearLoginState();
+                    window.location.href = 'index.html';
+                    return;
+                }
+                console.warn('校验登录态失败，继续使用本地缓存', e);
             }
 
-            // 设置accountOwner
+            // 设置accountOwner（存档归属者）
             if (ownerId) {
-                const ownerTx = db.transaction(['users'], 'readonly');
-                const ownerStore = ownerTx.objectStore('users');
-                accountOwner = await new Promise(resolve => {
-                    const req = ownerStore.get(ownerId);
-                    req.onsuccess = () => resolve(req.result);
-                });
-                if (!accountOwner) {
-                    alert('存档所属用户不存在');
-                    window.location.href = 'home.html';
-                    return;
+                if (ownerId === currentUser.accountId) {
+                    accountOwner = currentUser;
+                } else {
+                    // 好友的存档：从服务端查对方信息
+                    accountOwner = { accountId: ownerId, username: ownerId };
+                    try {
+                        if (window.WM && window.WM.friends) {
+                            const u = await window.WM.friends.lookup({ accountId: ownerId });
+                            if (u) accountOwner = { accountId: u.accountId, username: u.username || u.nickname || ownerId };
+                        }
+                    } catch (e) {
+                        console.warn('查询存档归属者失败，使用 ID 兜底', e);
+                    }
                 }
             } else {
                 accountOwner = currentUser;
@@ -1704,6 +1709,11 @@
 
             // 加载存档列表到下拉框
             await loadArchiveDropdown(accountOwner.accountId);
+
+            // 协作模式：从后端加载好友存档，并启动轮询同步
+            if (window.__sharedMode && archiveId) {
+                await startSharedSync(ownerId, archiveId);
+            }
 
             // 从 text.html「返回地图」带回来的 focusId：定位并聚焦到该文本框
             const focusId = urlParams.get('focusId');
@@ -2064,6 +2074,8 @@
             const iconDataUrl = document.getElementById('archive-icon').src;
 
             await updateArchive(currentArchiveId, { name, mapDataUrl, markersData, textMarkersData, iconDataUrl });
+            // 协作模式下把改动推送到后端
+            if (window.__sharedMode && typeof window.__sharedPush === 'function') window.__sharedPush();
             alert('存档已更新');
             await loadArchiveDropdown(currentUser.accountId);
         }
@@ -3504,6 +3516,110 @@
 
                 if (sm) sm.innerText = '已同步来自明细页的修改';
             });
+        }
+
+        // ===== 好友协作：从后端读写他人存档，并轮询同步 =====
+        // 说明：当前后端用 JSON 落盘 + 轮询实现「准实时」协作，
+        // 不是真正的 WebSocket 实时，但足以满足多人先后编辑同一存档。
+        let __sharedTimer = null;
+        let __sharedLastStamp = 0;
+        let __sharedApplying = false;
+
+        async function startSharedSync(ownerAccountId, archiveId) {
+            if (!window.WM || !window.WM.friends) {
+                console.warn('api.js 未加载，协作模式不可用');
+                return;
+            }
+            const pollMs = (window.APP_CONFIG && window.APP_CONFIG.SYNC_POLL_MS) || 4000;
+
+            // 1) 首次拉取
+            try {
+                const remote = await window.WM.friends.getArchive(ownerAccountId, archiveId);
+                if (remote) {
+                    applySharedArchive(remote);
+                    __sharedLastStamp = remote.updatedAt || Date.now();
+                    document.getElementById('status-msg').innerText =
+                        `协作模式：已加载 ${ownerAccountId} 的存档，每 ${Math.round(pollMs / 1000)} 秒同步一次`;
+                } else {
+                    document.getElementById('status-msg').innerText = '协作模式：后端没有找到该存档';
+                }
+            } catch (e) {
+                console.warn('协作加载失败', e);
+                document.getElementById('status-msg').innerText = '协作模式：加载失败（' + (e.message || e) + '）';
+            }
+
+            // 2) 轮询
+            if (__sharedTimer) clearInterval(__sharedTimer);
+            __sharedTimer = setInterval(async () => {
+                // 正在画/正在编辑文本时跳过，避免打断用户操作
+                if (isDrawing || window.__textboxKeepVisible) return;
+                if (__sharedApplying) return;
+                try {
+                    const remote = await window.WM.friends.getArchive(ownerAccountId, archiveId);
+                    if (!remote) return;
+                    const stamp = remote.updatedAt || 0;
+                    if (stamp > __sharedLastStamp) {
+                        __sharedApplying = true;
+                        applySharedArchive(remote);
+                        __sharedLastStamp = stamp;
+                        const sm = document.getElementById('status-msg');
+                        if (sm) sm.innerText = '已同步他人的最新修改';
+                    }
+                } catch (e) {
+                    console.warn('协作轮询失败', e);
+                } finally {
+                    __sharedApplying = false;
+                }
+            }, pollMs);
+
+            // 3) 本地改动后推送到后端（防抖，避免频繁请求）
+            const pushShared = debounce(async () => {
+                if (__sharedApplying) return;
+                try {
+                    const payload = {
+                        archiveId,
+                        accountId: ownerAccountId,
+                        name: (document.getElementById('save-name') || {}).value || '未命名存档',
+                        mapDataUrl: window.drawingCanvas ? window.drawingCanvas.toDataURL() : null,
+                        markersData: serializeMarkers(),
+                        textMarkersData: serializeTextMarkers(),
+                        iconDataUrl: (document.getElementById('archive-icon') || {}).src || null,
+                        updatedAt: Date.now(),
+                    };
+                    await window.WM.friends.saveArchive(ownerAccountId, archiveId, payload);
+                    __sharedLastStamp = payload.updatedAt;
+                } catch (e) {
+                    console.warn('协作保存失败', e);
+                }
+            }, 1500);
+            window.__sharedPush = pushShared;
+        }
+
+        // 把后端存档内容应用到界面
+        function applySharedArchive(archive) {
+            if (archive.mapDataUrl) {
+                const img = new Image();
+                img.onload = () => {
+                    ctx.clearRect(0, 0, texWidth, texHeight);
+                    ctx.drawImage(img, 0, 0, texWidth, texHeight);
+                    updateTexture();
+                };
+                img.src = archive.mapDataUrl;
+            }
+            clearMarkers();
+            (archive.markersData || archive.markers || []).forEach(m =>
+                addMarker(m.lat, m.lon, m.name, m.category || 'default', m.level));
+            clearTextMarkers();
+            (archive.textMarkersData || archive.textMarkers || []).forEach(m => {
+                const el = addTextMarker(m.lat, m.lon, m.contentHTML || m.text || '');
+                if (el) {
+                    if (m.width) el.style.width = m.width + 'px';
+                    if (m.height) el.style.height = m.height + 'px';
+                }
+            });
+            updateAllTextBoxPositions();
+            const sn = document.getElementById('save-name');
+            if (sn && archive.name) sn.value = archive.name;
         }
 
         startup();

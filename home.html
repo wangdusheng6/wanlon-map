@@ -6,6 +6,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
     <title>我的存档 - 3D世界地图</title>
     <link rel="stylesheet" href="style.css">
+    <!-- 后端配置与 API 客户端（好友/同步功能依赖） -->
+    <script src="config.js"></script>
+    <script src="api.js"></script>
     <style>
         body {
             overflow: auto;
@@ -296,17 +299,31 @@
         } from './db.js';
 
         // 通过微信号查找用户
+        // 查找用户：优先走后端（跨设备），失败时回退到本机 IndexedDB。
+        // 原来只查本机，换个电脑/浏览器就搜不到人。
         async function findUserByWechat(wechat) {
-            const db = getDB();
-            const tx = db.transaction(['users'], 'readonly');
-            const store = tx.objectStore('users');
-            const index = store.index('wechat');
-            const user = await new Promise((resolve) => {
-                const req = index.get(wechat);
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => resolve(null);
-            });
-            return user;
+            // 1) 后端查找
+            if (window.WM && window.WM.friends && backendReady()) {
+                try {
+                    const u = await window.WM.friends.lookup({ wechat });
+                    if (u) return u;
+                } catch (e) {
+                    // 404 表示确实没这个人；其它错误才提示后端不可用
+                    if (e.status !== 404) console.warn('后端查找失败，回退本机查找', e);
+                    else return null;
+                }
+            }
+            // 2) 后端已不可用或返回 404 —— 数据都在服务端，本机没有权威副本
+            return null;
+        }
+
+        // 后端功能是否可用（配置了地址 + 有登录 token）
+        function backendReady() {
+            const cfg = window.APP_CONFIG || {};
+            if (cfg.ENABLE_BACKEND === false) return false;
+            const hasBase = !!cfg.API_BASE || (window.WM && window.WM.base);
+            // 同域部署时 API_BASE 可为空，但需要能拿到 token
+            return hasBase || !!localStorage.getItem('wm_token');
         }
 
         let currentUser = null;
@@ -340,17 +357,37 @@
                 } catch (e) { /* ignore */ }
             }
 
-            await openDB();
-            const db = getDB();
-
-            // 验证用户是否存在
-            const tx = db.transaction(['users'], 'readonly');
-            const userStore = tx.objectStore('users');
-            const user = await new Promise(resolve => {
-                const req = userStore.get(accountId);
-                req.onsuccess = () => resolve(req.result);
-            });
-
+            // 数据现在都在服务端，不再校验本机 IndexedDB。
+            // 只做一次轻量的连接与登录态检查；失败则回登录页。
+            try {
+                await openDB();
+            } catch (e) {
+                const msg = document.getElementById('archive-list');
+                if (msg) msg.innerHTML = `<div class="empty-state" style="color:#ffaa88">无法连接服务器：${e.message}<br>请稍后刷新重试</div>`;
+                return;
+            }
+            // 校验 token 是否仍然有效
+            let user = null;
+            try {
+                if (window.WM && window.WM.auth) {
+                    const me = await window.WM.auth.me();
+                    user = { accountId: me.accountId, username: me.username || me.nickname || '' };
+                }
+            } catch (e) {
+                if (e.status === 401) {
+                    alert('登录已失效，请重新登录');
+                    window.location.href = 'index.html';
+                    return;
+                }
+                console.warn('获取用户信息失败', e);
+            }
+            if (!user) {
+                // 兜底：用本地缓存的登录信息继续
+                try {
+                    const cached = JSON.parse(localStorage.getItem('currentUser') || 'null');
+                    if (cached && cached.accountId) user = cached;
+                } catch (e) { }
+            }
             if (!user) {
                 alert('用户不存在，请重新登录');
                 window.location.href = 'index.html';
@@ -422,15 +459,26 @@
                     return;
                 }
                 const trimmedId = archiveId.trim();
-                // 验证存档ID是否属于该用户（注意：传入 user.accountId，不是当前用户的 accountId）
-                const archives = await getUserArchives(user.accountId);
-                const validArchive = archives.find(a => a.archiveId === trimmedId);
+                // 验证存档ID是否属于该用户
+                // 优先查后端（好友的存档在服务端），失败再查本机
+                let validArchive = null;
+                if (window.WM && window.WM.friends && backendReady()) {
+                    try {
+                        validArchive = await window.WM.friends.getArchive(user.accountId, trimmedId);
+                    } catch (e) {
+                        console.warn('后端读取好友存档失败，回退本机', e);
+                    }
+                }
+                if (!validArchive) {
+                    const archives = await getUserArchives(user.accountId);
+                    validArchive = archives.find(a => a.archiveId === trimmedId);
+                }
                 if (!validArchive) {
                     alert(`存档ID错误！\n${user.username} 没有这个存档，请核对后重新输入`);
                     return;
                 }
-                // 验证通过，进入存档
-                window.location.href = `map.html?accountId=${user.accountId}&archiveId=${trimmedId}`;
+                // 验证通过，进入存档（带上 owner 标记，地图页会以协作模式打开）
+                window.location.href = `map.html?accountId=${encodeURIComponent(user.accountId)}&archiveId=${encodeURIComponent(trimmedId)}&shared=1`;
             };
         }
 

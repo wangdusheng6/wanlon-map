@@ -8,14 +8,24 @@
   <!-- 引用现成的 style.css -->
   <link rel="stylesheet" href="style.css">
   <style>
-    /* 仅保留 text.html 特有的布局样式 */
+    /* ===== 与 home.html 统一的设计语言 =====
+     * 背景渐变、圆角、按钮胶囊形、卡片边框全部对齐 home.html，
+     * 让四个页面看起来是同一个产品。
+     */
+    body {
+      overflow: auto;
+      min-height: 100vh;
+      background: linear-gradient(135deg, #0a1620 0%, #1a2a3a 100%);
+      padding: 20px;
+      margin: 0;
+    }
+
     .text-detail-wrap {
-      max-width: 980px;
+      max-width: 900px;
       margin: 0 auto;
-      padding: 24px;
-      height: 100vh;
-      overflow-y: auto;
-      background: var(--bg, #0b121a);
+      padding: 0;
+      min-height: calc(100vh - 40px);
+      background: transparent;
     }
 
     .text-detail-header {
@@ -24,49 +34,87 @@
       justify-content: space-between;
       gap: 12px;
       margin-bottom: 20px;
+      padding: 16px 20px;
       flex-wrap: wrap;
+      background: #1e2a32cc;
+      backdrop-filter: blur(8px);
+      border-radius: 20px;
+      border: 1px solid #6c8fb0;
     }
 
     .text-detail-header h1 {
       font-size: 20px;
       margin: 0;
-      color: var(--text, #e8edf2);
+      color: #ffd966;
+      font-weight: 600;
     }
 
     .text-detail-btns {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 10px;
       align-items: center;
     }
 
+    /* 统一按钮：胶囊形 + 蓝色主色，对齐 home.html 的 .btn-group button */
     .text-detail-btns button,
     .text-detail-btns .btn {
-      padding: 6px 12px;
+      padding: 8px 16px;
       font-size: 13px;
+      background: #2c7da0;
+      border: none;
+      color: #fff;
+      border-radius: 30px;
+      cursor: pointer;
+      transition: 0.2s;
+      text-decoration: none;
+      display: inline-block;
+      line-height: 1.2;
+      font-family: inherit;
+    }
+
+    .text-detail-btns button:hover,
+    .text-detail-btns .btn:hover {
+      background: #1f6390;
+    }
+
+    .text-detail-btns .danger-btn,
+    .text-detail-btns .btn.danger-btn {
+      background: #a04141;
+    }
+
+    .text-detail-btns .danger-btn:hover,
+    .text-detail-btns .btn.danger-btn:hover {
+      background: #7a3030;
     }
 
     .sep {
       width: 1px;
-      height: 28px;
-      background: var(--border, #2a3a4a);
+      height: 24px;
+      background: #6c8fb0;
+      opacity: 0.5;
       margin: 0 2px;
     }
 
+    /* 卡片对齐 home.html 的 .create-card / .archive-card */
     .text-detail-card {
-      background: var(--card, #111a24);
-      border: 1px solid var(--border, #2a3a4a);
-      border-radius: 12px;
-      padding: 16px;
+      background: #1e2a32cc;
+      backdrop-filter: blur(8px);
+      border: 1px solid #6c8fb0;
+      border-radius: 20px;
+      padding: 20px;
       min-height: 200px;
     }
 
     .text-detail-hint {
-      color: var(--muted, #9fb3c8);
+      color: #8aaec0;
       font-size: 12px;
-      margin-top: 12px;
-      padding-top: 12px;
-      border-top: 1px solid var(--border, #2a3a4a);
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      background: #1e2a3299;
+      border: 1px dashed #6c8fb0;
+      line-height: 1.7;
     }
 
     #detailBox {
@@ -74,10 +122,18 @@
       outline: none;
       min-height: 160px;
       line-height: 1.65;
+      color: #e8edf2;
     }
 
     #detailBox[contenteditable="true"] {
       caret-color: #ffd598;
+    }
+
+    /* 编辑态给出明显的视觉反馈 */
+    #detailBox[contenteditable="true"] {
+      outline: 1px dashed #ffaa66;
+      outline-offset: 6px;
+      border-radius: 8px;
     }
 
     #detailBox img {
@@ -98,51 +154,66 @@
     }
 
     .text-detail-info {
-      color: var(--muted, #9fb3c8);
+      color: #8aaec0;
       font-size: 12px;
       margin-top: 16px;
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
       align-items: center;
-      border-top: 1px solid var(--border, #2a3a4a);
+      border-top: 1px solid #6c8fb055;
       padding-top: 12px;
     }
 
     .chip {
       display: inline-block;
-      padding: 2px 8px;
-      border: 1px solid var(--border, #2a3a4a);
-      border-radius: 999px;
-      color: var(--muted, #9fb3c8);
-      background: rgba(255, 255, 255, 0.05);
+      padding: 3px 10px;
+      border: 1px solid #6c8fb0;
+      border-radius: 20px;
+      color: #8aaec0;
+      background: #2d3e4b;
     }
 
     .detail-toolbar {
       display: none;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
-      margin: 8px 0 12px;
+      margin: 0 0 16px;
+      padding: 10px 14px;
       align-items: center;
+      background: #1e2a32cc;
+      backdrop-filter: blur(8px);
+      border: 1px solid #6c8fb0;
+      border-radius: 16px;
     }
 
     .detail-toolbar button,
     .detail-toolbar select,
     .detail-toolbar input {
-      background: var(--btn-bg, #1e2a32);
-      border: 1px solid var(--border, #2a3a4a);
-      color: var(--text, #e8edf2);
-      border-radius: 8px;
-      padding: 6px 10px;
+      background: #2d3e4b;
+      border: 1px solid #7f9cbb;
+      color: #fff;
+      border-radius: 20px;
+      padding: 6px 14px;
       font-size: 13px;
       cursor: pointer;
+      font-family: inherit;
+      transition: 0.2s;
     }
 
-    .detail-toolbar button:hover {
-      background: var(--btn-hover, #2d3e4b);
+    .detail-toolbar button:hover,
+    .detail-toolbar select:hover {
+      background: #3a4f60;
     }
 
-    /* 工具栏按钮的激活态（对应当前光标处的格式） */
+    .detail-toolbar input[type="color"] {
+      padding: 2px;
+      width: 40px;
+      height: 32px;
+      border-radius: 20px;
+    }
+
+    /* 工具栏按钮的激活态 */
     .detail-toolbar button.active {
       background: #ffaa66;
       color: #10202c;
@@ -156,13 +227,13 @@
 
     .toast-msg {
       position: fixed;
-      bottom: 20px;
+      bottom: 24px;
       left: 50%;
       transform: translateX(-50%);
       background: #1e2a32e6;
       backdrop-filter: blur(8px);
-      padding: 8px 18px;
-      border-radius: 40px;
+      padding: 10px 20px;
+      border-radius: 30px;
       font-size: 13px;
       color: #ffeaac;
       border: 1px solid #ffaa66;
@@ -217,26 +288,52 @@
       }
     }
 
+    /* 用户横幅：与 home.html 的 .user-header 观感一致 */
     .user-banner {
       display: flex;
       flex-direction: column;
       align-items: center;
       gap: 10px;
-      margin: 8px 0 14px;
+      margin: 0 0 16px;
+      padding: 14px;
+      background: #2d3e4b;
+      border-radius: 16px;
+      border: 1px solid #7f9cbb;
     }
 
     .user-banner img {
-      width: 72px;
-      height: 72px;
+      width: 64px;
+      height: 64px;
       border-radius: 50%;
       object-fit: cover;
-      border: 2px solid var(--border, #2a3a4a);
+      border: 2px solid #2c7da0;
+      background: #2c7da0;
     }
 
     .user-banner .name {
-      font-size: 18px;
-      color: var(--text, #e8edf2);
+      font-size: 17px;
+      color: #ffd966;
       font-weight: 600;
+    }
+
+    @media (max-width: 720px) {
+      .text-detail-wrap {
+        padding: 0;
+      }
+
+      .text-detail-header {
+        padding: 14px;
+      }
+
+      .text-detail-btns {
+        gap: 8px;
+      }
+
+      .text-detail-btns button,
+      .text-detail-btns .btn {
+        padding: 7px 12px;
+        font-size: 12px;
+      }
     }
   </style>
 </head>
@@ -360,7 +457,7 @@
     const userAvatar = document.getElementById('userAvatar');
     const userName = document.getElementById('userName');
 
-    const EMPTY_HINT = '<p style="color:#9fb3c8">没有内容，点击编辑开始撰写</p>';
+    const EMPTY_HINT = '<p style="color:#8aaec0">没有内容，点击编辑开始撰写</p>';
 
     // =========== 工具 ===========
     let toastTimer = null;
@@ -1095,7 +1192,6 @@
       });
     }
     init();
-  </script>
   </script>
 
 </body>
