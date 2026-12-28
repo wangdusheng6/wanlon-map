@@ -1206,7 +1206,24 @@
             div.title = `等级 ${lv.label}`;
         }
 
-        function addMarker(lat, lon, name, category = 'default', level = DEFAULT_LEVEL) {
+        // 标注 / 文本框的稳定 id：老存档里没有 id 的，用位置+内容派生，
+        // 这样两个客户端各自算出的 id 一致，op 日志不会把同一条重复创建两遍。
+        function fnv1a(str) {
+            let h = 0x811c9dc5;
+            for (let i = 0; i < str.length; i++) {
+                h ^= str.charCodeAt(i);
+                h = Math.imul(h, 0x01000193) >>> 0;
+            }
+            return h.toString(36);
+        }
+        function markerIdFrom(lat, lon, name) {
+            return 'm' + fnv1a(Number(lat).toFixed(4) + '|' + Number(lon).toFixed(4) + '|' + String(name || ''));
+        }
+        function textIdFrom(lat, lon, html) {
+            return 'tx' + fnv1a(Number(lat).toFixed(4) + '|' + Number(lon).toFixed(4) + '|' + String(html || '').slice(0, 80));
+        }
+
+        function addMarker(lat, lon, name, category = 'default', level = DEFAULT_LEVEL, mid = null) {
             const div = document.createElement('div');
             // 用 innerHTML 由 renderMarkerLabelText 统一渲染（含等级徽标）
             div.textContent = `${name} (${lat.toFixed(2)}, ${lon.toFixed(2)})`;
@@ -1218,7 +1235,7 @@
             const theta = lon * Math.PI / 180;
             labelObj.position.set(radius * Math.sin(phi) * Math.cos(theta), radius * Math.cos(phi), radius * Math.sin(phi) * Math.sin(theta));
             scene.add(labelObj);
-            const marker = { label: labelObj, lat, lon, name, category, level: normalizeLevel(level) };
+            const marker = { label: labelObj, lat, lon, name, category, level: normalizeLevel(level), mid: mid || markerIdFrom(lat, lon, name) };
             markersList.push(marker);
             applyMarkerStyle(marker);
             // 需求：双击标注点应直接进入「编辑点」模式并弹出编辑菜单。
@@ -1247,9 +1264,9 @@
         }
 
         // 文本标注相关
-        function addTextMarker(lat, lon, htmlOrText = '在这里输入…') {
+        function addTextMarker(lat, lon, htmlOrText = '在这里输入…', providedId = null) {
             const layer = ensureTextLayer();
-            const id = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now());
+            const id = providedId || ((crypto.randomUUID && crypto.randomUUID()) || String(Date.now()));
             const el = document.createElement('div');
             el.className = 'text-box';
             el.setAttribute('contenteditable', 'true');
@@ -1576,6 +1593,8 @@
 
         async function saveCurrentSession() {
             if (!currentUser) return;
+            // 任何标注/文本框改动都会走到这里：顺手把差异作为 op 广播出去
+            if (window.Collab) Collab.syncMarkersSoon();
             const canvas = window.drawingCanvas;
             const imageData = canvas.toDataURL();
 
@@ -2029,6 +2048,7 @@
         // 统一的标注序列化：避免各处写法不一致导致 category / 尺寸 / id 丢失
         function serializeMarkers() {
             return markersList.map(m => ({
+                mid: m.mid || (m.mid = markerIdFrom(m.lat, m.lon, m.name)),
                 lat: m.lat,
                 lon: m.lon,
                 name: m.name,
@@ -3551,6 +3571,12 @@
             es: null,
             pollTimer: null,
             pulling: false,
+            // 标注 / 文本框的已广播状态（id -> 字段签名），用于本地 diff
+            lastM: new Map(),
+            lastT: new Map(),
+            markerOpsSeen: false,
+            syncTimer: null,
+            ready: false,
 
             init(acct, aid) {
                 if (!acct || !aid) return;
@@ -3566,6 +3592,17 @@
                     if (this.pollTimer) clearInterval(this.pollTimer);
                     // SSE 在部分网络/代理下会静默断流，3 秒兜底拉取
                     this.pollTimer = setInterval(() => this.pull(), 3000);
+                    // 老存档第一次接入 op 日志：把当前标注/文本框「声明」一次，
+                    // id 是从位置派生的稳定值，两端重复声明也只会互相覆盖，不会重复出现
+                    this.lastM = this.snapshotM();
+                    this.lastT = this.snapshotT();
+                    if (!this.markerOpsSeen && (this.lastM.size || this.lastT.size)) {
+                        this.lastM = new Map();
+                        this.lastT = new Map();
+                        this.ready = true;
+                        this.syncMarkers();
+                    }
+                    this.ready = true;
                     const n = this.applied.size;
                     if (n) {
                         const sm = document.getElementById('status-msg');
@@ -3629,9 +3666,138 @@
                     };
                     img.src = op.dataUrl;
                 }
+                if (op.type === 'marker') {
+                    this.markerOpsSeen = true;
+                    const idx = markersList.findIndex(m => m.mid === op.mid);
+                    if (op.action === 'del') {
+                        if (idx >= 0) {
+                            try { scene.remove(markersList[idx].label); } catch (e) { /* ignore */ }
+                            markersList.splice(idx, 1);
+                        }
+                    } else if (idx >= 0) {
+                        const m = markersList[idx];
+                        m.lat = op.lat; m.lon = op.lon; m.name = op.name || m.name;
+                        m.category = op.category || 'default';
+                        m.level = normalizeLevel(op.level);
+                        applyMarkerStyle(m);
+                        setMarkerPosition(m, op.lat, op.lon);
+                    } else {
+                        addMarker(op.lat, op.lon, op.name || '地点', op.category || 'default', op.level, op.mid);
+                    }
+                    this.lastM = this.snapshotM();
+                    return;
+                }
+
+                if (op.type === 'text') {
+                    this.markerOpsSeen = true;
+                    const box = textboxMap.get(op.tid);
+                    const meta0 = textMarkers.find(t => t.id === op.tid);
+                    if (op.action === 'del') {
+                        if (box) {
+                            try { box.ro && box.ro.disconnect(); } catch (e) { /* ignore */ }
+                            try { box.el.remove(); } catch (e) { /* ignore */ }
+                            try { box.toolbar && box.toolbar.remove(); } catch (e) { /* ignore */ }
+                            textboxMap.delete(op.tid);
+                        }
+                        const i = textMarkers.findIndex(t => t.id === op.tid);
+                        if (i >= 0) textMarkers.splice(i, 1);
+                        updateAllTextBoxPositions();
+                    } else {
+                        // 正在输入的人优先，别把远端内容顶掉
+                        if (box && document.activeElement === box.el) return;
+                        if (box && meta0) {
+                            try { box.ro && box.ro.disconnect(); } catch (e) { /* ignore */ }
+                            try { box.el.remove(); } catch (e) { /* ignore */ }
+                            try { box.toolbar && box.toolbar.remove(); } catch (e) { /* ignore */ }
+                            textboxMap.delete(op.tid);
+                            const i = textMarkers.findIndex(t => t.id === op.tid);
+                            if (i >= 0) textMarkers.splice(i, 1);
+                        }
+                        const el = addTextMarker(op.lat, op.lon, op.contentHTML || '', op.tid);
+                        const rec2 = textMarkers.find(t => t.id === op.tid);
+                        if (el && op.width) el.style.width = op.width + 'px';
+                        if (el && op.height) el.style.height = op.height + 'px';
+                        if (rec2) {
+                            if (op.width) rec2.width = op.width;
+                            if (op.height) rec2.height = op.height;
+                            if (op.title) rec2.title = op.title;
+                        }
+                        updateAllTextBoxPositions();
+                    }
+                    this.lastT = this.snapshotT();
+                    return;
+                }
             },
 
-            // ---- 本地笔画记录 ----
+            // ---- 标注 / 文本框：本地状态快照与差异广播 ----
+            snapshotM() {
+                const out = new Map();
+                for (const m of markersList) {
+                    if (!m.mid) m.mid = markerIdFrom(m.lat, m.lon, m.name);
+                    out.set(m.mid, [m.lat, m.lon, m.name, m.category || 'default', normalizeLevel(m.level)].join('\u0001'));
+                }
+                return out;
+            },
+
+            snapshotT() {
+                const out = new Map();
+                for (const t of textMarkers) {
+                    out.set(t.id, [t.lat, t.lon, t.contentHTML || '', Math.round(t.width || 200), Math.round(t.height || 40), t.title || ''].join('\u0001'));
+                }
+                return out;
+            },
+
+            syncMarkersSoon() {
+                // 初始历史还没拉完时不动，避免把远端状态当成我的改动回灌
+                if (!this.enabled || !this.ready) return;
+                if (this.syncTimer) return;
+                this.syncTimer = setTimeout(() => { this.syncTimer = null; this.syncMarkers(); }, 600);
+            },
+
+            syncMarkers() {
+                if (!this.enabled || !this.ready) return;
+                const curM = this.snapshotM();
+                const curT = this.snapshotT();
+                const ops = [];
+                const nid = () => (crypto.randomUUID && crypto.randomUUID()) || ('o' + Date.now() + Math.random().toString(16).slice(2, 8));
+                const now = () => Date.now();
+
+                for (const [mid, sig] of curM) {
+                    if (this.lastM.get(mid) === sig) continue;
+                    const m = markersList.find(x => x.mid === mid);
+                    if (!m) continue;
+                    ops.push({
+                        id: nid(), ts: now(), type: 'marker',
+                        action: this.lastM.has(mid) ? 'update' : 'add',
+                        mid, lat: m.lat, lon: m.lon, name: m.name,
+                        category: m.category || 'default', level: normalizeLevel(m.level),
+                    });
+                }
+                for (const mid of this.lastM.keys()) {
+                    if (!curM.has(mid)) ops.push({ id: nid(), ts: now(), type: 'marker', action: 'del', mid });
+                }
+                for (const [tid, sig] of curT) {
+                    if (this.lastT.get(tid) === sig) continue;
+                    const t = textMarkers.find(x => x.id === tid);
+                    if (!t) continue;
+                    ops.push({
+                        id: nid(), ts: now(), type: 'text',
+                        action: this.lastT.has(tid) ? 'update' : 'add',
+                        tid, lat: t.lat, lon: t.lon,
+                        contentHTML: t.contentHTML || '',
+                        width: Math.round(t.width || 200), height: Math.round(t.height || 40),
+                        title: t.title || '',
+                    });
+                }
+                for (const tid of this.lastT.keys()) {
+                    if (!curT.has(tid)) ops.push({ id: nid(), ts: now(), type: 'text', action: 'del', tid });
+                }
+                this.lastM = curM;
+                this.lastT = curT;
+                if (!ops.length) return;
+                this.queue.push(...ops);
+                this.scheduleFlush();
+            },
             beginStroke(kind) {
                 if (!this.enabled) return;
                 this.rec = {
@@ -3825,12 +3991,20 @@
                 };
                 img.src = archive.mapDataUrl;
             }
+            // 协作绘制开启后，标注/文本框以 op 日志为准；
+            // 否则每 4 秒用旧存档整份覆盖会把别人刚加的标注抹掉
+            if (window.Collab && Collab.enabled) {
+                const sn0 = document.getElementById('save-name');
+                if (sn0 && archive.name) sn0.value = archive.name;
+                return;
+            }
             clearMarkers();
             (archive.markersData || archive.markers || []).forEach(m =>
-                addMarker(m.lat, m.lon, m.name, m.category || 'default', m.level));
+                addMarker(m.lat, m.lon, m.name, m.category || 'default', m.level, m.mid));
             clearTextMarkers();
             (archive.textMarkersData || archive.textMarkers || []).forEach(m => {
-                const el = addTextMarker(m.lat, m.lon, m.contentHTML || m.text || '');
+                const el = addTextMarker(m.lat, m.lon, m.contentHTML || m.text || '',
+                    m.id || textIdFrom(m.lat, m.lon, m.contentHTML || m.text || ''));
                 if (el) {
                     if (m.width) el.style.width = m.width + 'px';
                     if (m.height) el.style.height = m.height + 'px';
