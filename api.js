@@ -160,6 +160,25 @@
     /** 写入/更新共享存档（协作编辑） */
     saveArchive: (accountId, archiveId, archive) =>
       request('PUT', `/api/shared/archives/${encodeURIComponent(accountId)}/${encodeURIComponent(archiveId)}`, archive).then((d) => d.data),
+
+    /* ---------- 真并发绘制：有序 op 日志 ---------- *
+     * 每一笔都是不可变 op，按时间戳 + id 落库，多人同时画互不覆盖。
+     * since 为毫秒时间戳，客户端回退 3 秒作重叠窗口以抵消时钟漂移。
+     * -------------------------------------------------- */
+    getOps: (accountId, archiveId, opts = {}) => {
+      const qs = new URLSearchParams();
+      qs.set('since', String(opts.since || 0));
+      qs.set('limit', String(opts.limit || 400));
+      return request('GET', `/api/shared/ops/${encodeURIComponent(accountId)}/${encodeURIComponent(archiveId)}?${qs.toString()}`);
+    },
+
+    pushOps: (accountId, archiveId, ops) =>
+      request('POST', `/api/shared/ops/${encodeURIComponent(accountId)}/${encodeURIComponent(archiveId)}`, { ops }),
+
+    /** SSE 地址：EventSource 不能带请求头，token 走 query */
+    streamUrl: (accountId, archiveId, since) =>
+      `${BASE}/api/shared/stream/${encodeURIComponent(accountId)}/${encodeURIComponent(archiveId)}` +
+      `?token=${encodeURIComponent(Token.get() || '')}&since=${Number(since) || 0}`,
   };
 
   global.WM = { base: BASE, health, auth, data, helpers, friends, Token };
