@@ -800,7 +800,8 @@
 
         function drawOnCanvas(lat, lon, color, radius = brushSize, isEraser = false) {
             if (!drawingReady) return;
-            const mask = getActiveSelectionMaskCanvas();
+            // 重放远端笔迹时绕开本地选区裁剪（别人的笔不应受我的选区影响）
+            const mask = __collabBatch ? null : getActiveSelectionMaskCanvas();
 
             // 极区补偿：横向半径按纬度收缩，纵向保持原半径
             const latScale = getLatScale(lat);
@@ -831,7 +832,7 @@
                 if (y + ry > texHeight && x - rx < 0) { drawAt(x + texWidth, y - texHeight); }
                 if (y + ry > texHeight && x + rx > texWidth) { drawAt(x - texWidth, y - texHeight); }
                 ctx.restore();
-                updateTexture();
+                if (!__collabBatch) updateTexture();
                 return;
             }
 
@@ -866,7 +867,7 @@
 
             // 橡皮是“画白色”，普通绘制是画颜色，这里统一贴回主画布
             ctx.drawImage(paintLayer, 0, 0);
-            updateTexture();
+            if (!__collabBatch) updateTexture();
         }
 
         function floodFill(lat, lon, fillColor) {
@@ -1713,6 +1714,12 @@
             // 协作模式：从后端加载好友存档，并启动轮询同步
             if (window.__sharedMode && archiveId) {
                 await startSharedSync(ownerId, archiveId);
+            }
+
+            // 真并发绘制：只要有存档 ID 且已登录，就把笔迹接入 op 日志
+            // （自己的存档和好友的存档都一样，多个浏览器同时画互不覆盖）
+            if (archiveId) {
+                Collab.init(ownerId || (currentUser && currentUser.accountId), archiveId);
             }
 
             // 从 text.html「返回地图」带回来的 focusId：定位并聚焦到该文本框
@@ -2580,6 +2587,8 @@
                                 ctx.drawImage(img, 0, 0, texWidth, texHeight);
                                 updateTexture();
                                 document.getElementById('status-msg').innerText = '图片导入成功，可用橡皮擦删除';
+                                // 整幅替换对方的画布
+                                Collab.snapshot();
                                 // 自动保存
                                 if (currentUser) saveCurrentSession();
                             };
@@ -2747,15 +2756,20 @@
                 if (drawingEnabled) {
                     saveToUndoStack();
                     isDrawing = true;
+                    Collab.beginStroke('brush');
+                    Collab.addPoint(lat, lon);
                     strokeSegment(null, { lat, lon }, currentColor, false, brushSize);
                     lastPos = { lat, lon };
                 } else if (fillEnabled) {
                     saveToUndoStack();
                     floodFill(lat, lon, currentColor);
                     document.getElementById('status-msg').innerText = '填色完成';
+                    Collab.snapshot();
                 } else if (eraserEnabled) {
                     saveToUndoStack();
                     isDrawing = true;
+                    Collab.beginStroke('eraser');
+                    Collab.addPoint(lat, lon);
                     strokeSegment(null, { lat, lon }, '#000000', true, brushSize);
                     lastPos = { lat, lon };
                 } else if (selectMode && isSelecting) {
@@ -2847,6 +2861,7 @@
                     const result = getLatLonFromMouse({ clientX: x, clientY: y });
                     if (result && lastPos) {
                         const { lat, lon } = result;
+                        Collab.addPoint(lat, lon);
                         // 用 strokeSegment 做跨 180° 与极区的自适应插值
                         strokeSegment(lastPos, { lat, lon },
                             eraserEnabled ? '#000' : currentColor, eraserEnabled, brushSize);
@@ -2858,6 +2873,7 @@
             function onPointerEnd() {
                 isDrawing = false;
                 lastPos = null;
+                Collab.endStroke();
                 saveCurrentSession();
 
                 // 矩形/圆形完成
@@ -3518,6 +3534,206 @@
             });
         }
 
+        // ===== 真并发绘制：有序 op 日志 + SSE 实时同步 =====
+        // 每一笔都作为一条不可变的 op 追加到后端，别人按时间序重放，
+        // 因此两个人同时画不会互相覆盖；填色/导入图片用 snapshot op 整体替换底图。
+        let __collabBatch = false;   // 批量重放时抑制逐点纹理上传，并忽略本地选区裁剪
+        let __collabRetry = null;
+        const Collab = {
+            enabled: false,
+            acct: null,
+            aid: null,
+            applied: new Set(),      // 已应用的 op id（去重）
+            since: 0,                // 已应用的最大 at（毫秒）
+            queue: [],
+            flushTimer: null,
+            rec: null,
+            es: null,
+            pollTimer: null,
+            pulling: false,
+
+            init(acct, aid) {
+                if (!acct || !aid) return;
+                if (!window.WM || !window.WM.friends || !window.WM.friends.getOps) {
+                    console.warn('api.js 未就绪，协作绘制不可用');
+                    return;
+                }
+                this.acct = acct;
+                this.aid = aid;
+                this.enabled = true;
+                this.pull().then(() => {
+                    this.startStream();
+                    if (this.pollTimer) clearInterval(this.pollTimer);
+                    // SSE 在部分网络/代理下会静默断流，3 秒兜底拉取
+                    this.pollTimer = setInterval(() => this.pull(), 3000);
+                    const n = this.applied.size;
+                    if (n) {
+                        const sm = document.getElementById('status-msg');
+                        if (sm) sm.innerText = `协作绘制已开启：已重放 ${n} 条历史笔迹，两人可同时画`;
+                    }
+                }).catch((e) => {
+                    console.warn('协作历史加载失败', e);
+                    this.enabled = false;
+                });
+            },
+
+            async pull() {
+                if (!this.enabled || this.pulling) return;
+                this.pulling = true;
+                try {
+                    for (let page = 0; page < 30; page++) {
+                        const from = this.since ? Math.max(0, this.since - 3000) : 0;
+                        const d = await window.WM.friends.getOps(this.acct, this.aid, { since: from, limit: 400 });
+                        const list = (d && d.data) || [];
+                        for (const it of list) {
+                            const op = it.op;
+                            if (!op || !op.id || this.applied.has(op.id)) continue;
+                            this.applied.add(op.id);
+                            this.apply(op);
+                            if (op.at > this.since) this.since = op.at;
+                        }
+                        if (!d || !d.hasMore) break;
+                    }
+                } catch (e) {
+                    console.warn('协作拉取失败', e);
+                } finally {
+                    this.pulling = false;
+                }
+            },
+
+            apply(op) {
+                if (op.type === 'stroke') {
+                    const pts = op.pts || [];
+                    if (!pts.length) return;
+                    __collabBatch = true;
+                    try {
+                        let prev = null;
+                        for (const p of pts) {
+                            const cur = { lat: p[0], lon: p[1] };
+                            strokeSegment(prev, cur, op.color || '#000000', op.kind === 'eraser', op.radius || brushSize);
+                            prev = cur;
+                        }
+                    } finally {
+                        __collabBatch = false;
+                    }
+                    updateTexture();
+                    return;
+                }
+                if (op.type === 'snapshot' && op.dataUrl) {
+                    const img = new Image();
+                    img.onload = () => {
+                        ctx.clearRect(0, 0, texWidth, texHeight);
+                        ctx.drawImage(img, 0, 0, texWidth, texHeight);
+                        updateTexture();
+                        if (currentUser) saveCurrentSession();
+                    };
+                    img.src = op.dataUrl;
+                }
+            },
+
+            // ---- 本地笔画记录 ----
+            beginStroke(kind) {
+                if (!this.enabled) return;
+                this.rec = {
+                    id: (crypto.randomUUID && crypto.randomUUID()) || ('op' + Date.now() + Math.random().toString(16).slice(2, 8)),
+                    ts: Date.now(),
+                    type: 'stroke',
+                    kind: kind === 'eraser' ? 'eraser' : 'brush',
+                    color: kind === 'eraser' ? '#ffffff' : currentColor,
+                    radius: brushSize,
+                    pts: [],
+                };
+            },
+
+            addPoint(lat, lon) {
+                if (!this.rec) return;
+                const pts = this.rec.pts;
+                const last = pts[pts.length - 1];
+                // 同像素内的抖动丢掉，减小 op 体积
+                if (last && Math.abs(last[0] - lat) < 0.02 && Math.abs(last[1] - lon) < 0.02) return;
+                pts.push([Math.round(lat * 1000) / 1000, Math.round(lon * 1000) / 1000]);
+            },
+
+            endStroke() {
+                const rec = this.rec;
+                this.rec = null;
+                if (!rec || !this.enabled || !rec.pts.length) return;
+                this.queue.push(rec);
+                this.scheduleFlush();
+            },
+
+            scheduleFlush() {
+                if (this.flushTimer) return;
+                this.flushTimer = setTimeout(() => { this.flushTimer = null; this.flush(); }, 700);
+            },
+
+            async flush() {
+                if (!this.enabled || !this.queue.length) return;
+                const batch = this.queue.splice(0, 200);
+                try {
+                    const d = await window.WM.friends.pushOps(this.acct, this.aid, batch);
+                    for (const it of (d && d.data) || []) {
+                        this.applied.add(it.op.id);
+                        if (it.op.at > this.since) this.since = it.op.at;
+                    }
+                    if (this.queue.length) this.scheduleFlush();
+                } catch (e) {
+                    console.warn('op 发送失败，3 秒后重试', e);
+                    this.queue.unshift(...batch);
+                    setTimeout(() => this.scheduleFlush(), 3000);
+                }
+            },
+
+            // 整幅替换（填色 / 导入图片 / 清空）
+            snapshot() {
+                if (!this.enabled) return;
+                if (!window.drawingCanvas) return;
+                const dataUrl = window.drawingCanvas.toDataURL('image/jpeg', 0.72);
+                this.queue.push({
+                    id: (crypto.randomUUID && crypto.randomUUID()) || ('snap' + Date.now()),
+                    ts: Date.now(),
+                    type: 'snapshot',
+                    dataUrl,
+                    w: texWidth,
+                    h: texHeight,
+                });
+                this.scheduleFlush();
+            },
+
+            startStream() {
+                if (!window.WM || !window.WM.friends || !window.WM.friends.streamUrl) return;
+                const open = () => {
+                    try { if (this.es) this.es.close(); } catch (e) { /* ignore */ }
+                    let es;
+                    try {
+                        es = new EventSource(window.WM.friends.streamUrl(this.acct, this.aid, this.since));
+                    } catch (e) {
+                        console.warn('SSE 建连失败', e);
+                        return;
+                    }
+                    this.es = es;
+                    es.onmessage = (ev) => {
+                        let msg;
+                        try { msg = JSON.parse(ev.data); } catch (e) { return; }
+                        for (const it of (msg && msg.ops) || []) {
+                            const op = it.op || it;
+                            if (!op || !op.id || this.applied.has(op.id)) continue;
+                            this.applied.add(op.id);
+                            this.apply(op);
+                            if (op.at > this.since) this.since = op.at;
+                        }
+                    };
+                    es.onerror = () => {
+                        try { es.close(); } catch (e) { /* ignore */ }
+                        if (!this.enabled) return;
+                        clearTimeout(__collabRetry);
+                        __collabRetry = setTimeout(open, 4000);
+                    };
+                };
+                open();
+            },
+        };
+
         // ===== 好友协作：从后端读写他人存档，并轮询同步 =====
         // 说明：当前后端用 JSON 落盘 + 轮询实现「准实时」协作，
         // 不是真正的 WebSocket 实时，但足以满足多人先后编辑同一存档。
@@ -3580,7 +3796,8 @@
                         archiveId,
                         accountId: ownerAccountId,
                         name: (document.getElementById('save-name') || {}).value || '未命名存档',
-                        mapDataUrl: window.drawingCanvas ? window.drawingCanvas.toDataURL() : null,
+                        // 协作绘制开启时画布走 op 日志，这里不再整幅覆盖，避免把别人的笔迹抹掉
+                        mapDataUrl: (window.Collab && Collab.enabled) ? undefined : (window.drawingCanvas ? window.drawingCanvas.toDataURL() : null),
                         markersData: serializeMarkers(),
                         textMarkersData: serializeTextMarkers(),
                         iconDataUrl: (document.getElementById('archive-icon') || {}).src || null,
@@ -3597,6 +3814,8 @@
 
         // 把后端存档内容应用到界面
         function applySharedArchive(archive) {
+            // 存档里的整幅图只当「历史底图」用：协作模式下它不再被写入，
+            // 后续笔迹由 op 日志叠加（snapshot op 会整幅替换它）
             if (archive.mapDataUrl) {
                 const img = new Image();
                 img.onload = () => {
