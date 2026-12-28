@@ -276,7 +276,7 @@
         <!-- 搜索好友 -->
         <div class="create-card">
             <h3 style="margin-top: 0; color: #ffd966;">查找好友</h3>
-            <input type="text" id="search-wechat" placeholder="对方的微信号" style="width: 100%; margin-bottom: 8px;">
+            <input type="text" id="search-wechat" placeholder="对方的邮箱或微信号" style="width: 100%; margin-bottom: 8px;">
             <button id="btn-search-user">搜索</button>
             <div id="search-result" style="margin-top: 10px; display: none;"></div>
         </div>
@@ -298,14 +298,17 @@
             changePassword
         } from './db.js';
 
-        // 通过微信号查找用户
+        // 通过微信号或邮箱查找用户
         // 查找用户：优先走后端（跨设备），失败时回退到本机 IndexedDB。
         // 原来只查本机，换个电脑/浏览器就搜不到人。
-        async function findUserByWechat(wechat) {
+        async function findUserByWechat(keyword) {
+            const id = String(keyword || '').trim();
+            // 含 @ 视为邮箱（账号主键），否则按微信号查
+            const query = id.indexOf('@') > -1 ? { accountId: id.toLowerCase() } : { wechat: id };
             // 1) 后端查找
             if (window.WM && window.WM.friends && backendReady()) {
                 try {
-                    const u = await window.WM.friends.lookup({ wechat });
+                    const u = await window.WM.friends.lookup(query);
                     if (u) return u;
                 } catch (e) {
                     // 404 表示确实没这个人；其它错误才提示后端不可用
@@ -434,51 +437,54 @@
             document.getElementById('btn-create-archive').onclick = createNewArchive;
             // 搜索按钮
             document.getElementById('btn-search-user').onclick = async () => {
-                const wechat = document.getElementById('search-wechat').value.trim();
+                const keyword = document.getElementById('search-wechat').value.trim();
                 const resultDiv = document.getElementById('search-result');
-                if (!wechat) {
-                    alert('请输入微信号');
+                if (!keyword) {
+                    alert('请输入对方的邮箱或微信号');
                     return;
                 }
                 resultDiv.innerHTML = '<div style="color: #ffdd99;">搜索中...</div>';
                 resultDiv.style.display = 'block';
-                const user = await findUserByWechat(wechat);
+                const user = await findUserByWechat(keyword);
                 if (!user) {
-                    resultDiv.innerHTML = '<span style="color: #ffaa88;">未找到该微信号的用户</span>';
+                    resultDiv.innerHTML = '<span style="color: #ffaa88;">未找到该用户（请确认对方已注册，邮箱或微信号填写无误）</span>';
                     return;
                 }
                 // 显示搜索结果
                 resultDiv.innerHTML = `<div style="background: #2d3e4b; padding: 10px; border-radius: 12px;">
                     <div style="color: #ffd966;">找到用户：${user.username}</div>
-                    <div style="color: #8aaec0; margin-top: 5px;">账号ID: <span style="color: #ffaa66; font-family: monospace;">${user.accountId}</span></div>
+                    <div style="color: #8aaec0; margin-top: 5px;">账号：<span style="color: #ffaa66; font-family: monospace;">${user.accountId}</span></div>
+                    <div id="friend-archives" style="margin-top: 8px; color: #8aaec0;">正在读取对方的存档...</div>
                 </div>`;
-                // 弹出弹窗，让对方输入存档ID
-                const archiveId = prompt(`请输入 ${user.username} 的存档ID：`);
-                if (!archiveId || !archiveId.trim()) {
-                    alert('已取消');
-                    return;
-                }
-                const trimmedId = archiveId.trim();
-                // 验证存档ID是否属于该用户
-                // 优先查后端（好友的存档在服务端），失败再查本机
-                let validArchive = null;
-                if (window.WM && window.WM.friends && backendReady()) {
-                    try {
-                        validArchive = await window.WM.friends.getArchive(user.accountId, trimmedId);
-                    } catch (e) {
-                        console.warn('后端读取好友存档失败，回退本机', e);
+
+                // 直接列出对方的存档让对方点选，不再要求手输存档ID
+                const box = document.getElementById('friend-archives');
+                let map = null;
+                try {
+                    if (window.WM && window.WM.friends && backendReady()) {
+                        map = await window.WM.friends.listArchives(user.accountId);
                     }
+                } catch (e) {
+                    console.warn('读取好友存档列表失败', e);
                 }
-                if (!validArchive) {
-                    const archives = await getUserArchives(user.accountId);
-                    validArchive = archives.find(a => a.archiveId === trimmedId);
-                }
-                if (!validArchive) {
-                    alert(`存档ID错误！\n${user.username} 没有这个存档，请核对后重新输入`);
+                const entries = map && typeof map === 'object' ? Object.entries(map) : [];
+                if (!entries.length) {
+                    box.innerHTML = '<span style="color: #ffaa88;">对方暂时没有存档</span>';
                     return;
                 }
-                // 验证通过，进入存档（带上 owner 标记，地图页会以协作模式打开）
-                window.location.href = `map.html?accountId=${encodeURIComponent(user.accountId)}&archiveId=${encodeURIComponent(trimmedId)}&shared=1`;
+                box.innerHTML = '<div style="margin-bottom: 6px;">对方的存档（点一个进入）：</div>';
+                entries
+                    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+                    .forEach(([archiveId, doc]) => {
+                        const btn = document.createElement('button');
+                        btn.style.cssText = 'display: block; width: 100%; margin: 4px 0; text-align: left;';
+                        const when = doc.updatedAt ? new Date(doc.updatedAt).toLocaleString() : '';
+                        btn.textContent = `${doc.name || '未命名存档'}${when ? '  ·  ' + when : ''}`;
+                        btn.onclick = () => {
+                            window.location.href = `map.html?accountId=${encodeURIComponent(user.accountId)}&archiveId=${encodeURIComponent(archiveId)}&shared=1`;
+                        };
+                        box.appendChild(btn);
+                    });
             };
         }
 
